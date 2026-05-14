@@ -234,7 +234,21 @@ class MCPSession:
         if self.process:
             try:
                 self.process.terminate()
-                await self.process.wait()
+                try:
+                    # Bound the wait so an unresponsive subprocess can't
+                    # wedge the session-manager cleanup task forever.
+                    await asyncio.wait_for(self.process.wait(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        f"Session {self.session_id}: terminate() didn't exit in 5s; sending SIGKILL",
+                    )
+                    self.process.kill()
+                    try:
+                        await asyncio.wait_for(self.process.wait(), timeout=5.0)
+                    except asyncio.TimeoutError:
+                        logger.error(
+                            f"Session {self.session_id}: subprocess survived SIGKILL+5s; leaking",
+                        )
             except (ProcessLookupError, OSError):
                 # Process already terminated or system error - this is fine
                 pass
@@ -377,8 +391,13 @@ class MCPSessionManager:
                 for session_id in expired_sessions:
                     session = self.sessions.pop(session_id, None)
                     if session:
-                        await session.close()
-                        logger.info(f"Cleaned up expired session {session_id}")
+                        try:
+                            await session.close()
+                            logger.info(f"Cleaned up expired session {session_id}")
+                        except Exception as e:
+                            logger.error(
+                                f"Error closing expired session {session_id}: {e}",
+                            )
 
             except asyncio.CancelledError:
                 break
